@@ -1,0 +1,621 @@
+import numpy as np
+import control as ct
+from scipy.integrate import trapezoid
+import analysis.open_loop as ol
+import matplotlib.pyplot as plt
+from pathlib import Path
+
+
+A_bar = ol.A_bar
+B_bar = ol.B_bar
+C_bar = ol.C_bar
+D_bar = ol.D_bar
+E_bar = ol.E_bar
+
+A_a = np.block([[A_bar, np.zeros((4,2))], [-C_bar, np.zeros((2,2))]])
+B_a = np.vstack([B_bar, np.zeros((2,2))])
+B_r = np.vstack([np.zeros((4,2)), np.identity(2)])
+E_a = np.vstack([E_bar, np.zeros((2,1))])
+C_a = np.hstack([C_bar, np.zeros((2,2))])
+
+controllabilityMatrix = ct.ctrb(A_a, B_a)
+controllabilityRank = np.linalg.matrix_rank(controllabilityMatrix)
+singVals = np.linalg.svd(controllabilityMatrix, compute_uv=False)
+
+print("Augmented controllability matrix:")
+print(controllabilityMatrix)
+
+print("Matrix dimensions:",
+      controllabilityMatrix.shape)
+
+print("Matrix rank:", controllabilityRank)
+
+print("Singular values:", singVals)
+
+print("Condition number:",
+      np.linalg.cond(controllabilityMatrix))
+
+if controllabilityRank == 6:
+    print("The augmented system is completely controllable.")
+else:
+    print("The augmented system is not completely controllable.")
+
+#Initial Weight matricies
+integralTimeScale = 100.0
+rho = 0.04
+
+Qx = np.identity(4)
+Qxi = (1 / integralTimeScale ** 2) * np.identity(2)
+Qa =  np.block([[Qx, np.zeros((4,2))], [np.zeros((2,4)), Qxi]])
+
+R = rho * np.identity(2)
+
+print("\nAugmented state weighting matrix:")
+print(Qa)
+
+print("Control effort weighting matrix:")
+print(R)
+
+#Solving Riccati Eqn for gain
+Ka, P, eigenvals = ct.lqr(A_a, B_a, Qa, R) #returns optimal augmented feedback gain, the P matrix in the Riccati Eqn, and the closed loop eigenvalues
+
+Kx = Ka[:, :4]
+Ki = Ka[:, 4:6]
+
+A_lqi = A_a - B_a @ Ka
+
+print("\nRiccati solution:")
+print(P)
+
+print("\nAugmented feedback gain:")
+print(Ka)
+
+print("\nPhysical state feedback gain:")
+print(Kx)
+
+print("\nIntegral feedback gain:")
+print(Ki)
+
+print("\nClosed-loop eigenvalues:")
+print(np.linalg.eigvals(A_lqi))
+
+alpha_lqi = np.max(
+    np.real(np.linalg.eigvals(A_lqi))
+)
+
+print("Spectral abscissa:", alpha_lqi)
+
+if alpha_lqi < 0:
+    print("The LQI closed-loop system is asymptotically stable.")
+else:
+    print("The LQI closed-loop system is not asymptotically stable.")
+
+    # Riccati equation verification
+
+riccatiResidual = (A_a.T @ P + P @ A_a - P @ B_a @ Ka + Qa)
+
+absoluteResidual = np.linalg.norm(riccatiResidual, ord="fro")
+
+relativeResidual = absoluteResidual / (
+    np.linalg.norm(A_a.T @ P, ord="fro")
+    + np.linalg.norm(P @ A_a, ord="fro")
+    + np.linalg.norm(P @ B_a @ Ka, ord="fro")
+    + np.linalg.norm(Qa, ord="fro"))
+
+print("Absolute Riccati residual:", absoluteResidual)
+print("Relative Riccati residual:", relativeResidual)
+
+print("Riccati solution verified:",
+      relativeResidual < 1e-8)
+
+#simulation set up
+scenarios = np.array([[0.01, 0, 0],[0, 0.01, 0],[0, 0, 0.01]])
+
+xa0 = np.zeros(6)
+
+T = 6000
+dt = 1
+
+t = np.arange(0, T + dt, dt)
+
+def simulateLQI(Ka, scenario):
+
+    A_lqi = A_a - B_a @ Ka
+
+    B_sim = np.hstack([B_r, E_a])
+    D_sim = np.zeros((2,3))
+
+    sys = ct.ss(A_lqi, B_sim, C_a, D_sim)
+
+    w = np.tile(scenario.reshape(3,1), (1, len(t)))
+
+    response = ct.forced_response(sys, T=t, U=w, X0 = xa0, return_x=True)
+
+    return response
+
+def responseEval(Ka, scenario):
+
+    response = simulateLQI(Ka, scenario)
+
+    y = response.outputs
+    r = response.inputs[:2, :]
+
+    e = r - y
+    xa = response.states
+
+    u = -Ka @ xa
+
+    return e, u, y
+
+def controllerPerformance(Ka):
+
+    ISE = 0.0
+    ISCE = 0.0
+
+    for scenario in scenarios:
+
+        e, u, y = responseEval(Ka, scenario)
+
+        
+        ISE += trapezoid(np.sum(e**2, axis=0), x=t)
+        ISCE += trapezoid(np.sum(u**2, axis=0), x=t)
+
+    return ISE, ISCE
+
+ISE, ISCE = controllerPerformance(Ka)
+
+print("\nInitial LQI performance:")
+
+print("ISE:", ISE)
+print("ISCE:", ISCE)
+
+print("Common performance index:", ISE + 0.04 * ISCE)
+
+for scenario in scenarios:
+
+    e, u, y = responseEval(Ka, scenario)
+
+    print("\nScenario:", scenario)
+
+    print("Final outputs (%):")
+    print(100 * y[:, -1])
+
+    print("Final tracking errors (%):")
+    print(100 * e[:, -1])
+
+    print("Maximum absolute tracking errors (%):")
+    print(100 * np.max(np.abs(e), axis=1))
+
+    print("Maximum absolute control inputs (%):")
+    print(100 * np.max(np.abs(u), axis=1))
+
+
+Ka_initial = Ka.copy()
+
+integralTimeScales = np.array([25, 50, 100, 200, 400])
+
+inputTolerances = np.array([0.01, 0.02, 0.03, 0.05, 0.075, 0.10])
+
+outputTolerance = 0.01
+
+Qx = np.identity(4) 
+
+def synthesizeLQI(integralTimeScale, rho):
+
+    Qxi = (1 / integralTimeScale ** 2) * np.identity(2)
+    Qa = np.block([[Qx, np.zeros((4, 2))],[np.zeros((2, 4)), Qxi]])
+    R = rho * np.identity(2)
+
+    Ka, P, eigenvalues = ct.lqr(A_a, B_a, Qa, R)
+
+    return Ka, P, eigenvalues
+
+performanceResults = []
+
+for integralTimeScale in integralTimeScales:
+    for tolerance in inputTolerances:
+
+        rho = (outputTolerance / tolerance) ** 2
+
+        Ka_candidate, P_candidate, eigenvalues = (synthesizeLQI(integralTimeScale, rho))
+
+        alpha = np.max(np.real(eigenvalues))
+
+        if alpha > -1e-4: continue
+
+        ISE, ISCE = controllerPerformance(Ka_candidate)
+    # Common comparison objective
+        J = ISE + 0.04 * ISCE
+
+        performanceResults.append([integralTimeScale, tolerance, rho, ISE, ISCE, J, alpha])
+
+        print("\nIntegral time scale:", integralTimeScale)
+
+        print("Input tolerance:", tolerance)
+        print("Control effort weight:", rho)
+
+        print("ISE:", ISE)
+        print("ISCE:", ISCE)
+        print("Common performance index:", J)
+
+        print("Spectral abscissa:", alpha)
+
+performanceResults = np.array(performanceResults)
+
+refinedResults = []
+
+for timeScale in [5, 10, 15, 25]:
+
+    for rho in [0.001, 0.003, 0.01]:
+
+        Ka_candidate, P_candidate, eigenvalues = (
+            synthesizeLQI(timeScale, rho)
+        )
+
+        alpha = np.max(np.real(eigenvalues))
+
+        if alpha > -1e-4: continue
+
+        ISE, ISCE = controllerPerformance(Ka_candidate)
+
+        J = ISE + 0.04 * ISCE
+
+        tolerance = outputTolerance / np.sqrt(rho)
+
+        refinedResults.append([timeScale, tolerance, rho, ISE, ISCE, J, alpha])
+
+        print("\nIntegral time scale:", timeScale)
+        print("Control effort weight:", rho)
+        print("ISE:", ISE)
+        print("ISCE:", ISCE)
+        print("Common performance index:", J)
+        print("Spectral abscissa:", alpha)
+
+performanceResults = np.vstack([
+    performanceResults,
+    np.array(refinedResults)
+])
+
+# Remove the repeated weighting configuration
+performanceResults = np.unique(
+    performanceResults, axis=0
+)
+
+integralTimeScales = np.unique(
+    performanceResults[:, 0]
+)
+
+bestIndex = np.argmin(performanceResults[:, 5])
+bestResult = performanceResults[bestIndex]
+
+print("\nBest LQI candidate:")
+print("Integral time scale:", bestResult[0])
+print("Input tolerance:", bestResult[1])
+print("Control effort weight:", bestResult[2])
+print("ISE:", bestResult[3])
+print("ISCE:", bestResult[4])
+print("Common performance index:", bestResult[5])
+print("Spectral abscissa:", bestResult[6])
+print("Characteristic time:", 1 / abs(bestResult[6]))
+
+J_PI = 0.08428552472726791
+ISE_PI = 0.02164545494954669
+ISCE_PI = 1.566001744443031
+
+print("\nComparison with optimized PI:")
+
+print("ISE reduction (%):", 100 * (1 - bestResult[3] / ISE_PI))
+
+print("ISCE reduction (%):", 100 * (1 - bestResult[4] / ISCE_PI))
+
+print("Performance index reduction (%):", 100 * (1 - bestResult[5] / J_PI))
+
+Ka_final, P_final, eigenvalues_final = (
+    synthesizeLQI(bestResult[0],bestResult[2])
+)
+
+Kx_final = Ka_final[:, :4]
+Ki_final = Ka_final[:, 4:6]
+
+A_lqi_final = A_a - B_a @ Ka_final
+
+print("\nFinal physical state feedback gain:")
+print(Kx_final)
+
+print("\nFinal integral feedback gain:")
+print(Ki_final)
+
+print("\nFinal closed-loop eigenvalues:")
+print(eigenvalues_final)
+
+for scenario in scenarios:
+
+    e, u, y = responseEval(Ka_final, scenario)
+
+    print("\nScenario:", scenario)
+
+    print("Final tracking errors (%):")
+    print(100 * e[:, -1])
+
+    print("Maximum absolute tracking errors (%):")
+    print(100 * np.max(np.abs(e), axis=1))
+
+    print("Maximum absolute control inputs (%):")
+    print(100 * np.max(np.abs(u), axis=1))
+
+#plotting code made by chatGPT
+
+def plotPerformanceTradeoff():
+
+    fig, ax = plt.subplots(figsize=(3.5, 3.0))
+
+    for timeScale in integralTimeScales:
+
+        rows = performanceResults[
+            performanceResults[:, 0] == timeScale
+        ]
+
+        ax.plot(
+            rows[:, 4],
+            rows[:, 3],
+            "o-",
+            markersize=3,
+            linewidth=1.0,
+            label=fr"$T_\xi={timeScale}$ s"
+        )
+
+    ax.scatter(
+        ISCE_PI, ISE_PI,
+        marker="x",
+        color="black",
+        s=45,
+        label="Optimized PI"
+    )
+
+    ax.set_xlabel("Integrated squared control effort")
+    ax.set_ylabel("Integrated squared error")
+
+    ax.grid(True, linewidth=0.5, alpha=0.25)
+    ax.legend(fontsize=7)
+
+    fig.tight_layout()
+
+    save_dir = Path("figures")
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    fig.savefig(
+        save_dir / "lqi_performance_tradeoff.pdf",
+        bbox_inches="tight"
+    )
+
+    plt.show()
+
+def plotFinalResponse():
+
+    scenarioNames = [
+        "Pressure Reference Tracking",
+        "Water-Level Reference Tracking",
+        "Heat Disturbance Rejection"
+    ]
+
+    outputNames = ["Pressure", "Water level"]
+    inputNames = ["Feedwater", "Steam flow"]
+    colors = ["tab:blue", "tab:orange"]
+
+    plt.rcParams.update({
+        "font.family": "serif",
+        "font.size": 9,
+        "axes.labelsize": 9,
+        "axes.titlesize": 9,
+        "legend.fontsize": 7,
+        "xtick.labelsize": 8,
+        "ytick.labelsize": 8,
+        "mathtext.fontset": "stix"
+    })
+
+    fig, axes = plt.subplots(
+        3, 2,
+        figsize=(7.16, 7.0),
+        sharex=True
+    )
+
+    for i, scenario in enumerate(scenarios):
+
+        e0, u0, y0 = responseEval(
+            Ka_initial, scenario
+        )
+
+        ef, uf, yf = responseEval(
+            Ka_final, scenario
+        )
+
+        for j in range(2):
+
+            # Initial controller outputs
+            axes[i, 0].plot(
+                t, 100 * y0[j, :],
+                color=colors[j],
+                linestyle="--",
+                linewidth=0.9,
+                alpha=0.7,
+                label=f"{outputNames[j]} (Initial)"
+            )
+
+            # Final controller outputs
+            axes[i, 0].plot(
+                t, 100 * yf[j, :],
+                color=colors[j],
+                linestyle="-",
+                linewidth=1.3,
+                label=f"{outputNames[j]} (Final)"
+            )
+
+            # Output references
+            axes[i, 0].axhline(
+                100 * scenario[j],
+                color=colors[j],
+                linestyle=":",
+                linewidth=0.8,
+                alpha=0.5
+            )
+
+            # Initial controller inputs
+            axes[i, 1].plot(
+                t, 100 * u0[j, :],
+                color=colors[j],
+                linestyle="--",
+                linewidth=0.9,
+                alpha=0.7,
+                label=f"{inputNames[j]} (Initial)"
+            )
+
+            # Final controller inputs
+            axes[i, 1].plot(
+                t, 100 * uf[j, :],
+                color=colors[j],
+                linestyle="-",
+                linewidth=1.3,
+                label=f"{inputNames[j]} (Final)"
+            )
+
+        # Subplot titles
+        axes[i, 0].set_title(
+            f"({chr(97 + 2*i)}) {scenarioNames[i]}",
+            pad=6
+        )
+
+        axes[i, 1].set_title(
+            f"({chr(98 + 2*i)}) {scenarioNames[i]}",
+            pad=6
+        )
+
+        # Axis labels
+        axes[i, 0].set_ylabel(
+            "Output perturbation (%)"
+        )
+
+        axes[i, 1].set_ylabel(
+            "Input perturbation (%)"
+        )
+
+        # Axis formatting
+        for ax in axes[i, :]:
+
+            ax.set_xlim(0, 1500)
+            ax.set_xticks(np.arange(0, 1501, 250))
+
+            ax.grid(
+                True,
+                linewidth=0.5,
+                alpha=0.25
+            )
+
+    # Shared legend handles
+    outputHandles, outputLabels = (
+        axes[0, 0].get_legend_handles_labels()
+    )
+
+    inputHandles, inputLabels = (
+        axes[0, 1].get_legend_handles_labels()
+    )
+
+    # Figure spacing
+    fig.subplots_adjust(
+        left=0.105,
+        right=0.98,
+        bottom=0.09,
+        top=0.82,
+        hspace=0.35,
+        wspace=0.34
+    )
+
+    # Calculate column centers
+    leftPosition = axes[0, 0].get_position()
+    rightPosition = axes[0, 1].get_position()
+
+    leftCenter = (
+        leftPosition.x0 + leftPosition.x1
+    ) / 2
+
+    rightCenter = (
+        rightPosition.x0 + rightPosition.x1
+    ) / 2
+
+    # Column titles
+    fig.text(
+        leftCenter, 0.975,
+        "Regulated Outputs",
+        ha="center",
+        fontsize=11,
+        fontweight="bold"
+    )
+
+    fig.text(
+        rightCenter, 0.975,
+        "Manipulated Inputs",
+        ha="center",
+        fontsize=11,
+        fontweight="bold"
+    )
+
+    # Shared output legend
+    fig.legend(
+        outputHandles,
+        outputLabels,
+        loc="upper center",
+        bbox_to_anchor=(leftCenter, 0.945),
+        ncol=2,
+        frameon=True,
+        framealpha=1.0,
+        edgecolor="lightgray",
+        fontsize=7,
+        columnspacing=0.8,
+        handlelength=2.5
+    )
+
+    # Shared input legend
+    fig.legend(
+        inputHandles,
+        inputLabels,
+        loc="upper center",
+        bbox_to_anchor=(rightCenter, 0.945),
+        ncol=2,
+        frameon=True,
+        framealpha=1.0,
+        edgecolor="lightgray",
+        fontsize=7,
+        columnspacing=0.8,
+        handlelength=2.5
+    )
+
+    # Shared time-axis label
+    fig.supxlabel(
+        "Time (s)",
+        fontsize=10,
+        y=0.025
+    )
+
+    # Save figures
+    save_dir = Path("figures")
+    save_dir.mkdir(parents=True, exist_ok=True)
+
+    fig.savefig(
+        save_dir / "lqi_control_final_comparison.pdf",
+        format="pdf",
+        bbox_inches="tight",
+        pad_inches=0.04
+    )
+
+    fig.savefig(
+        save_dir / "lqi_control_final_comparison.png",
+        dpi=600,
+        bbox_inches="tight",
+        pad_inches=0.04
+    )
+
+    plt.show()
+
+    plt.show()
+if __name__ == "__main__":
+    plotFinalResponse()
+    plotPerformanceTradeoff()
